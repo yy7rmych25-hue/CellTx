@@ -3,7 +3,7 @@ import copy
 from dataclasses import dataclass
 
 from .crypto import ADDR_LEN, PUBKEY_LEN, SIG_LEN, H, address_of, verify
-from .tx import Tx, TxType
+from .tx import Tx, TxType, key_hash
 
 ZERO32 = bytes(32)
 MAX_EXPIRY_WINDOW = 30   # a tx may expire at most 30 epochs ahead
@@ -24,6 +24,7 @@ class Cell:
     head: bytes = ZERO32
     pubkey: bytes = b""
     frozen_until: int = -1
+    rotate_to: bytes = b""   # set by ROTATE: hash of the only key allowed next
 
 
 class Ledger:
@@ -61,11 +62,9 @@ class Ledger:
         if tx.fee < self.min_fee:
             raise TxError("fee_too_low")
         # 3. ownership, nonce and chain position
-        if address_of(tx.pubkey) != tx.cell:
-            raise TxError("not_owner", "public key does not match the cell address")
+        if not self.owns(tx.cell, tx.pubkey):
+            raise TxError("not_owner", "this key does not control the cell")
         c = self.cells.get(tx.cell, Cell())
-        if c.pubkey and c.pubkey != tx.pubkey:
-            raise TxError("not_owner", "cell is bound to another key")
         if c.frozen_until >= self.epoch:
             raise TxError("frozen", f"cell frozen until epoch {c.frozen_until}")
         if tx.nonce != c.nonce + 1 or tx.prev != c.head:
@@ -77,6 +76,9 @@ class Ledger:
         elif tx.type == TxType.UNLOCK:
             if c.locked < tx.amount or c.balance < tx.fee:
                 raise TxError("insufficient_funds")
+        elif tx.type == TxType.ROTATE:
+            if tx.amount != 0 or c.balance < tx.fee:
+                raise TxError("insufficient_funds" if tx.amount == 0 else "bad_amount")
         elif tx.type == TxType.RECV:
             ps = self.pending_sends.get(tx.link)
             if ps is None:
@@ -104,12 +106,30 @@ class Ledger:
         elif tx.type == TxType.UNLOCK:
             c.locked -= tx.amount
             c.balance += tx.amount
+        elif tx.type == TxType.ROTATE:
+            c.rotate_to = tx.link
         c.balance -= tx.fee
         burn = tx.fee // 2
         self.burned += burn
         self.supply -= burn
         self.interest_pool += tx.fee - burn
         c.nonce, c.head, c.pubkey = tx.nonce, tx.hash, tx.pubkey
+        if tx.type != TxType.ROTATE:
+            c.rotate_to = b""
+
+    def owns(self, addr: bytes, pubkey: bytes) -> bool:
+        """Who may sign for a cell: the key named by a pending ROTATE, else the bound key,
+        else (a fresh cell) the key whose address it is."""
+        c = self.cells.get(addr)
+        if c and c.rotate_to:
+            return key_hash(pubkey) == c.rotate_to
+        if c and c.pubkey:
+            return pubkey == c.pubkey
+        return address_of(pubkey) == addr
+
+    def force_rotate(self, addr: bytes, new_key_hash: bytes) -> None:
+        """Tier-2 recovery after guardians approved and the 24 h wait passed (simulated layer)."""
+        self.cell(addr).rotate_to = new_key_hash
 
     def freeze(self, addr: bytes, until: int) -> None:
         self.cell(addr).frozen_until = max(self.cell(addr).frozen_until, until)
@@ -122,7 +142,7 @@ class Ledger:
         parts = [b"%d" % self.epoch]
         for a in sorted(self.cells):
             c = self.cells[a]
-            parts.append(a + c.head + b"%d|%d|%d|%d" % (c.balance, c.locked, c.nonce, c.frozen_until))
+            parts.append(a + c.head + b"%d|%d|%d|%d" % (c.balance, c.locked, c.nonce, c.frozen_until) + c.rotate_to)
         for h in sorted(self.pending_sends):
             to, amt = self.pending_sends[h]
             parts.append(h + to + b"%d" % amt)

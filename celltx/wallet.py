@@ -1,7 +1,7 @@
 """Builds and signs transactions, tracking its own nonce and chain head."""
 from .crypto import KeyPair
 from .ledger import ZERO32
-from .tx import Tx, TxType, pad_addr
+from .tx import Tx, TxType, key_hash, pad_addr
 
 
 class Wallet:
@@ -12,7 +12,17 @@ class Wallet:
 
     @property
     def address(self) -> bytes:
-        return self.kp.address
+        return self._address
+
+    @property
+    def kp(self) -> KeyPair:
+        return self._kp
+
+    @kp.setter
+    def kp(self, value: KeyPair) -> None:
+        self._kp = value
+        if not hasattr(self, "_address"):
+            self._address = value.address   # the cell address stays the same after ROTATE
 
     def sync(self, ledger) -> None:
         c = ledger.cells.get(self.address)
@@ -39,3 +49,9 @@ class Wallet:
 
     def unlock(self, amount: int, epoch: int) -> Tx:
         return self._make(TxType.UNLOCK, bytes(32), amount, epoch)
+
+    def rotate(self, new_kp: KeyPair, epoch: int) -> Tx:
+        """Hand the cell to a new key. The old key stops working once this is final."""
+        tx = self._make(TxType.ROTATE, key_hash(new_kp.pubkey), 0, epoch)
+        self.kp = new_kp
+        return tx

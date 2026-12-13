@@ -26,6 +26,22 @@ class TestBasicFlow(unittest.TestCase):
         self.assertTrue(any(n.ledger.cells.get(k.address) for k in c.keys for n in c.nodes),
                         "nodes earned rewards")
 
+    def test_rotate_key_through_consensus(self):
+        from celltx.crypto import KeyPair
+        alice, bob = Wallet(), Wallet()
+        c = LocalCluster(4, genesis_extra={alice.address: 1000 * UNIT})
+        n0 = c.nodes[0]
+        old_kp, new_kp = alice.kp, KeyPair()
+        n0.submit(alice.rotate(new_kp, n0.ledger.epoch))
+        c.run(); c.epoch()
+        s = alice.send(bob.address, 10 * UNIT, n0.ledger.epoch)   # signed by the new key
+        n0.submit(s)
+        c.run(); c.epoch()
+        for n in c.nodes:
+            self.assertEqual(n.ledger.cells[alice.address].balance, 990 * UNIT - 2000)
+            self.assertFalse(n.ledger.owns(alice.address, old_kp.pubkey))
+        self.assertEqual(len({n.ledger.state_root() for n in c.nodes}), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

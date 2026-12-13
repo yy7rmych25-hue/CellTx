@@ -70,7 +70,7 @@ class Node:
         """Light checks, double-spend detection, then gossip. Full checks happen in proposals."""
         if tx.hash in self.mempool:
             return False
-        if tx.chain_id != self.p.chain_id or address_of(tx.pubkey) != tx.cell \
+        if tx.chain_id != self.p.chain_id or not self.ledger.owns(tx.cell, tx.pubkey) \
                 or not verify(tx.pubkey, tx.hash, tx.sig):
             self.log("reject tx", tx.hash.hex()[:8], "bad chain/owner/signature")
             return False

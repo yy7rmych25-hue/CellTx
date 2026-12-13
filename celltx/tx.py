@@ -13,6 +13,7 @@ class TxType(IntEnum):
     RECV = 2
     LOCK = 3
     UNLOCK = 4
+    ROTATE = 5   # link = key_hash(new public key); the next tx must be signed by that key
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,10 @@ class Tx:
     def from_dict(cls, d: dict) -> "Tx":
         b = {"cell", "prev", "link", "pubkey", "sig"}
         return cls(**{k: (bytes.fromhex(v) if k in b else v) for k, v in d.items()})
+
+
+def key_hash(pubkey: bytes) -> bytes:
+    return H(b"CTX-KEY", pubkey)
 
 
 def pad_addr(addr: bytes) -> bytes:
