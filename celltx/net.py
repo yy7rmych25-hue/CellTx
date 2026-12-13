@@ -1,49 +1,117 @@
-"""TCP transport: each node listens on its own port and sends JSON lines to its peers."""
+"""Network transport over encrypted channels (see secure.py).
+
+Validators connect to each other by name; wallets connect as anonymous clients and may only
+send transactions and queries.
+"""
 import asyncio
-import json
+import statistics
+from dataclasses import dataclass
 
-LIMIT = 16 * 1024 * 1024
+from .crypto import address_of
+from .secure import CLIENT, HandshakeError, MAX_FRAME, accept, connect
 
 
-class TcpNode:
-    def __init__(self, node, port: int, peer_ports: list, host: str = "127.0.0.1"):
-        self.node, self.port, self.host = node, port, host
-        self.queues = {p: asyncio.Queue() for p in peer_ports if p != port}
+@dataclass
+class Peer:
+    name: str
+    host: str
+    port: int
+    pubkey: bytes
+
+
+class NetNode:
+    def __init__(self, node, name: str, port: int, peers: dict, listen_host: str = "0.0.0.0"):
+        self.node, self.name, self.port, self.listen_host = node, name, port, listen_host
+        self.peers = {n: p for n, p in peers.items() if n != name}
+        self.known = {n: p.pubkey for n, p in self.peers.items()}
+        self.queues = {n: asyncio.Queue() for n in self.peers}
+        self.connected: set = set()
+        self.addr2name = {address_of(p.pubkey).hex(): n for n, p in self.peers.items()}
         node.broadcast = self.broadcast
+        node.send_to = self.send_to
+
+    def send_to(self, addr_hex: str, m: dict) -> None:
+        name = self.addr2name.get(addr_hex)
+        if name:
+            self.queues[name].put_nowait(m)
 
     def broadcast(self, m: dict) -> None:
-        line = (json.dumps(m) + "\n").encode()
         for q in self.queues.values():
-            q.put_nowait(line)
+            q.put_nowait(m)
 
-    async def _handle_conn(self, reader, writer):
+    async def _sender(self, name: str, q: asyncio.Queue):
+        peer, ch, pending = self.peers[name], None, None
+        while True:
+            if pending is None:
+                pending = await q.get()
+            try:
+                if ch is None:
+                    ch = await connect(peer.host, peer.port, self.node.kp, peer.pubkey, self.name)
+                    if name not in self.connected:
+                        self.connected.add(name)
+                        self.node.log("secure channel up ->", name)
+                await ch.send(pending)
+                pending = None
+            except (OSError, asyncio.IncompleteReadError, HandshakeError) as e:
+                if ch is not None or name in self.connected:
+                    self.node.log("lost", name, "-", type(e).__name__)
+                    self.connected.discard(name)
+                ch = None
+                await asyncio.sleep(1.0)
+
+    async def _on_conn(self, reader, writer):
         try:
-            while line := await reader.readline():
-                try:
-                    self.node.handle(json.loads(line))
-                except Exception as e:          # a bad message must never crash the node
-                    self.node.log("bad message:", e)
+            ch = await accept(reader, writer, self.node.kp, self.name, self.known)
+        except (HandshakeError, ValueError, KeyError, asyncio.IncompleteReadError) as e:
+            self.node.log("refused connection:", e)
+            writer.close()
+            return
+        try:
+            while True:
+                m = await ch.recv()
+                if ch.peer_id == CLIENT:
+                    if m.get("type") == "QUERY":
+                        await ch.send(self.query(m))
+                    elif m.get("type") == "TX":
+                        self.node.handle(m)
+                        await ch.send({"ok": True})
+                else:
+                    self.node.handle(m)
+        except asyncio.IncompleteReadError:
+            pass
+        except Exception as e:      # tampered frame, bad JSON, ...: drop this connection only
+            self.node.log("dropped connection from", ch.peer_id, "-", type(e).__name__)
         finally:
             writer.close()
 
-    async def _sender(self, peer: int, q: asyncio.Queue):
-        writer = None
-        while True:
-            line = await q.get()
-            while True:
-                try:
-                    if writer is None:
-                        _, writer = await asyncio.open_connection(self.host, peer, limit=LIMIT)
-                    writer.write(line)
-                    await writer.drain()
-                    break
-                except OSError:
-                    writer = None
-                    await asyncio.sleep(0.2)
+    def query(self, m: dict) -> dict:
+        L, what = self.node.ledger, m.get("what")
+        if what == "cell":
+            c = L.cells.get(bytes.fromhex(m["addr"]))
+            if c is None:
+                return {"exists": False, "epoch": L.epoch}
+            return {"exists": True, "epoch": L.epoch, "balance": c.balance, "locked": c.locked,
+                    "nonce": c.nonce, "head": c.head.hex(), "frozen_until": c.frozen_until}
+        if what == "pending":
+            to = bytes.fromhex(m["addr"])
+            return {"epoch": L.epoch, "sends": [{"hash": h.hex(), "amount": amt}
+                                                for h, (dst, amt) in L.pending_sends.items() if dst == to]}
+        if what == "status":
+            lat = self.node.latencies[-200:]
+            et = self.node.epoch_times[-50:]
+            gaps = [b - a for a, b in zip(et, et[1:])]
+            return {"name": self.name, "epoch": L.epoch, "root": L.state_root().hex(),
+                    "supply": L.supply, "mempool": len(self.node.mempool),
+                    "peers_connected": sorted(self.connected),
+                    "finality_seconds": {"count": len(lat),
+                                         "median": round(statistics.median(lat), 3) if lat else None,
+                                         "max": round(max(lat), 3) if lat else None},
+                    "epoch_seconds_median": round(statistics.median(gaps), 3) if gaps else None}
+        return {"error": "unknown query"}
 
     async def start(self):
-        self.server = await asyncio.start_server(self._handle_conn, self.host, self.port, limit=LIMIT)
-        self.tasks = [asyncio.create_task(self._sender(p, q)) for p, q in self.queues.items()]
+        self.server = await asyncio.start_server(self._on_conn, self.listen_host, self.port, limit=MAX_FRAME)
+        self.tasks = [asyncio.create_task(self._sender(n, q)) for n, q in self.queues.items()]
 
     async def epoch_loop(self, interval: float, patience: int = 3):
         """Every `interval` seconds let the leader propose; after `patience` idle ticks, rotate leader."""
@@ -60,8 +128,10 @@ class TcpNode:
                 last, idle = self.node.ledger.epoch, 0
 
 
-async def submit_over_tcp(port: int, tx, host: str = "127.0.0.1") -> None:
-    _, w = await asyncio.open_connection(host, port, limit=LIMIT)
-    w.write((json.dumps({"type": "TX", "tx": tx.to_dict()}) + "\n").encode())
-    await w.drain()
-    w.close()
+async def client_request(host: str, port: int, msg: dict, expect_pubkey: bytes = None) -> dict:
+    ch = await connect(host, port, None, expect_pubkey)
+    try:
+        await ch.send(msg)
+        return await ch.recv()
+    finally:
+        ch.close()

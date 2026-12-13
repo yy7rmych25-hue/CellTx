@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from celltx.consensus import Params, Validator          # noqa: E402
 from celltx.crypto import KeyPair                       # noqa: E402
-from celltx.net import TcpNode, submit_over_tcp         # noqa: E402
+from celltx.net import NetNode, Peer, client_request    # noqa: E402
 from celltx.node import Node                            # noqa: E402
 from celltx.tx import UNIT                              # noqa: E402
 from celltx.wallet import Wallet                        # noqa: E402
@@ -34,11 +34,17 @@ async def main(attack: bool, seconds: float, interval: float):
     behaviours = {2: "equivocate"} if attack else {}
     nodes = [Node(k, genesis, vals, p, behaviours.get(i, "honest"), name=f"node{i + 1}")
              for i, k in enumerate(keys)]
-    tcp = [TcpNode(n, port, PORTS) for n, port in zip(nodes, PORTS)]
+    peers = {f"node{i + 1}": Peer(f"node{i + 1}", "127.0.0.1", port, k.pubkey)
+             for i, (k, port) in enumerate(zip(keys, PORTS))}
+    tcp = [NetNode(n, f"node{i + 1}", port, peers, "127.0.0.1")
+           for i, (n, port) in enumerate(zip(nodes, PORTS))]
+
+    async def submit_over_tcp(port, tx):
+        await client_request("127.0.0.1", port, {"type": "TX", "tx": tx.to_dict()})
     for t in tcp:
         await t.start()
     loops = [asyncio.create_task(t.epoch_loop(interval)) for t in tcp]
-    print(f"5 nodes listening on {PORTS}, epoch every {interval}s")
+    print(f"5 nodes listening on {PORTS} (encrypted channels), epoch every {interval}s")
 
     send = alice.send(bob.address, 300 * UNIT, 0)
     await submit_over_tcp(9001, send)
@@ -64,7 +70,7 @@ async def main(attack: bool, seconds: float, interval: float):
     L = nodes[0].ledger
     for name, w in [("alice", alice), ("bob", bob), ("carol", carol)]:
         c = L.cells.get(w.address)
-        extra = f" (frozen until epoch {c.frozen_until})" if c and c.frozen_until >= 0 else ""
+        extra = f" (caught double-spending: frozen until epoch {c.frozen_until})" if c and c.frozen_until >= 0 else ""
         print(f"{name:6} {ctx(c.balance if c else 0)}{extra}")
     for n in nodes:
         reward = n.ledger.cells.get(n.id)
@@ -76,7 +82,7 @@ async def main(attack: bool, seconds: float, interval: float):
     if attack:
         print("\nnode1 log (attack events):")
         for e in nodes[0].events:
-            if "double" in e or "equivoc" in e or "slashed" in e:
+            if "double" in e or "slashed" in e or "dropped" in e or "reject" in e:
                 print("  ", e)
 
 

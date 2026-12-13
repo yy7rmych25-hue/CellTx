@@ -29,7 +29,10 @@ class Wallet:
         return self._make(TxType.SEND, pad_addr(to), amount, epoch)
 
     def receive(self, send_tx: Tx, epoch: int) -> Tx:
-        return self._make(TxType.RECV, send_tx.hash, send_tx.amount, epoch)
+        return self.receive_hash(send_tx.hash, send_tx.amount, epoch)
+
+    def receive_hash(self, send_hash: bytes, amount: int, epoch: int) -> Tx:
+        return self._make(TxType.RECV, send_hash, amount, epoch)
 
     def lock(self, amount: int, epoch: int) -> Tx:
         return self._make(TxType.LOCK, bytes(32), amount, epoch)

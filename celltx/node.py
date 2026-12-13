@@ -1,6 +1,7 @@
 """A CellTx node. Transport-agnostic: give it a `broadcast(msg)` function and feed it
 messages with `handle(msg)`. `net.py` wires it to TCP; `cluster.py` wires it in memory."""
 import json
+import time
 
 from .consensus import (Params, Validator, issuance_per_epoch, proposal_hash, select_committee,
                         split_rewards, threshold, vote_msg)
@@ -28,8 +29,9 @@ class Node:
         self.broadcast = broadcast or (lambda m: None)
         self.inject: list = []               # bad_leader: txs to slip into its proposal unchecked
         self.mempool: dict[bytes, Tx] = {}
-        self.slots: dict = {}                # (cell, nonce) -> first tx hash seen
+        self.slots: dict = {}                # (cell, nonce) -> first tx seen (kept after finality)
         self.ds_evidence: dict = {}          # cell -> (tx_a, tx_b) double-spend proof
+        self.conflicts_seen: set = set()
         self.slash_evidence: dict = {}       # voter -> conflicting votes proof
         self.round = 0
         self.proposals: dict = {}
@@ -39,10 +41,21 @@ class Node:
         self.last_cert: list = []
         self.prev_committee: list = []
         self.events: list = []
+        self.printer = None                  # set to print to print events live
+        self.send_to = None                  # transport hook: send_to(address_hex, msg)
+        self.history: list = []              # finalized (proposal, votes), for nodes that fall behind
+        self.replaying = False
+        self._last_sync_req = 0.0
+        self.first_seen: dict = {}           # tx hash -> time first seen (for finality latency)
+        self.latencies: list = []            # seconds from first seen to final
+        self.epoch_times: list = []          # wall-clock time of each finalized epoch
 
     # ---- helpers -------------------------------------------------------------
     def log(self, *a):
-        self.events.append(" ".join(str(x) for x in a))
+        line = " ".join(str(x) for x in a)
+        self.events.append(line)
+        if self.printer:
+            self.printer(f"[{self.name}] {line}")
 
     def committee(self) -> list:
         return select_committee(self.ledger.state_root(), list(self.validators.values()),
@@ -63,13 +76,19 @@ class Node:
             return False
         slot = (tx.cell, tx.nonce)
         first = self.slots.get(slot)
-        if first and first != tx.hash:
-            # two different signed txs for the same cell and nonce = double spend attempt
-            self.ds_evidence.setdefault(tx.cell, (self.mempool[first], tx))
-            self.log("double spend detected on cell", tx.cell.hex()[:8])
+        if first is not None and first.hash != tx.hash:
+            # two different signed txs for the same cell and nonce = double spend attempt,
+            # even if the first one is already final
+            if tx.hash not in self.conflicts_seen:
+                self.conflicts_seen.add(tx.hash)
+                self.ds_evidence.setdefault(tx.cell, (first, tx))
+                self.log("double spend detected on cell", tx.cell.hex()[:8])
+                if gossip:   # pass the conflicting tx on so every node can see the proof
+                    self.broadcast({"type": "TX", "tx": tx.to_dict()})
             return False
-        self.slots[slot] = tx.hash
+        self.slots[slot] = tx
         self.mempool[tx.hash] = tx
+        self.first_seen.setdefault(tx.hash, time.monotonic())
         if gossip:
             self.broadcast({"type": "TX", "tx": tx.to_dict()})
         return True
@@ -80,9 +99,39 @@ class Node:
         if t == "TX":
             self.submit(Tx.from_dict(m["tx"]))
         elif t == "PROPOSAL":
+            self._maybe_sync(m["epoch"], m["leader"])
             self.on_proposal(m)
         elif t == "VOTE":
+            self._maybe_sync(m["epoch"], m["voter"])
             self.on_vote(m)
+        elif t == "SYNC_REQ":
+            if self.send_to:
+                start = m["from"]
+                self.send_to(m["who"], {"type": "SYNC", "items": self.history[start:start + 50]})
+        elif t == "SYNC":
+            self.on_sync(m["items"])
+
+    # ---- catching up after a restart or a late start ------------------------------------
+    def _maybe_sync(self, epoch: int, peer_hex: str) -> None:
+        if epoch > self.ledger.epoch and self.send_to and time.monotonic() - self._last_sync_req > 2:
+            self._last_sync_req = time.monotonic()
+            self.log("behind at epoch", self.ledger.epoch, "- asking", peer_hex[:8], "for epochs up to", epoch)
+            self.send_to(peer_hex, {"type": "SYNC_REQ", "from": self.ledger.epoch, "who": self.id.hex()})
+
+    def on_sync(self, items: list) -> None:
+        """Replay finalized epochs: every proposal and vote is checked exactly as if live."""
+        self.replaying = True
+        try:
+            for it in items:
+                if it["proposal"]["epoch"] != self.ledger.epoch:
+                    continue
+                self.on_proposal(it["proposal"])
+                for v in it["votes"]:
+                    self.on_vote(v)
+        finally:
+            self.replaying = False
+        if items:
+            self.log("caught up to epoch", self.ledger.epoch)
 
     # ---- leader ------------------------------------------------------------------
     def tick(self) -> None:
@@ -148,7 +197,7 @@ class Node:
             self.log("reject proposal epoch", m["epoch"], "round", m["round"], "-", why)
             return
         self.proposals[(m["epoch"], m["round"], ph)] = m
-        if any(v.node_id == self.id for v in comm) and self.behaviour != "silent":
+        if any(v.node_id == self.id for v in comm) and self.behaviour != "silent" and not self.replaying:
             self._vote(m["epoch"], m["round"], ph)
         self._try_finalize(m["epoch"], m["round"], ph)
 
@@ -243,9 +292,14 @@ class Node:
         for v in self.prev_committee:
             s = self.scores.get(v.node_id, 0.0)
             self.scores[v.node_id] = 0.9 * s + 0.1 * (1.0 if v.node_id in voters else 0.0)
+        now = time.monotonic()
         for d in prop["txs"]:
             h = Tx.from_dict(d).hash
             self.mempool.pop(h, None)
+            if h in self.first_seen:
+                self.latencies.append(now - self.first_seen.pop(h))
+        self.epoch_times.append(now)
+        self.history.append({"proposal": prop, "votes": sorted(votes, key=lambda v: v["voter"])})
         L.epoch += 1
         self.last_cert = sorted(votes, key=lambda v: v["voter"])
         self.prev_committee = comm
