@@ -21,6 +21,8 @@ python3 sim/economy_sim.py                   # จำลองเศรษฐก
 
 ดู [docs/LAN_SETUP.md](docs/LAN_SETUP.md)
 
+ทดสอบในกลุ่มด้วยวอลเล็ตบนมือถือ: ดู [docs/GROUP_TEST.md](docs/GROUP_TEST.md)
+
 ## โครงสร้าง
 
 | ไฟล์ | หน้าที่ |
