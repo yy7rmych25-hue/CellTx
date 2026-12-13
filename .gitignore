@@ -4,3 +4,6 @@ __pycache__/
 sim/results.csv
 devnet/
 *.key
+
+# private tier-2 code: never publish
+private/

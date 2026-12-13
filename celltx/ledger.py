@@ -128,7 +128,7 @@ class Ledger:
         return address_of(pubkey) == addr
 
     def force_rotate(self, addr: bytes, new_key_hash: bytes) -> None:
-        """Tier-2 recovery after guardians approved and the 24 h wait passed (simulated layer)."""
+        """Hand a cell to a new key through an approved recovery rule (no signature from the old key)."""
         self.cell(addr).rotate_to = new_key_hash
 
     def freeze(self, addr: bytes, until: int) -> None:
