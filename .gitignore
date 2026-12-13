@@ -7,3 +7,4 @@ devnet/
 
 # private tier-2 code: never publish
 private/
+data/

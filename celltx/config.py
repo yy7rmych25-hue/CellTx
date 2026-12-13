@@ -1,4 +1,5 @@
 """Network config (network.json) and key files."""
+import hashlib
 import json
 import os
 
@@ -32,3 +33,10 @@ class Network:
             self.validators.append(Validator(address_of(pub), pub, v["stake"], v.get("asn", v["name"])))
             self.peers[v["name"]] = Peer(v["name"], v["host"], v["port"], pub)
         self.genesis = {bytes.fromhex(a): amt for a, amt in r["genesis"].items()}
+
+    def chain_tag(self) -> str:
+        """Short id of this chain's starting state (not hosts/ports), for naming data files."""
+        r = self.raw
+        core = {"chain_id": r["chain_id"], "params": r.get("params", {}), "genesis": r["genesis"],
+                "validators": sorted((v["pubkey"], v["stake"]) for v in r["validators"])}
+        return hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()[:8]

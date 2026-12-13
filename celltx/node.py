@@ -1,6 +1,7 @@
 """A CellTx node. Transport-agnostic: give it a `broadcast(msg)` function and feed it
 messages with `handle(msg)`. `net.py` wires it to TCP; `cluster.py` wires it in memory."""
 import json
+import os
 import time
 
 from .consensus import (Params, Validator, issuance_per_epoch, proposal_hash, select_committee,
@@ -49,6 +50,7 @@ class Node:
         self.first_seen: dict = {}           # tx hash -> time first seen (for finality latency)
         self.latencies: list = []            # seconds from first seen to final
         self.epoch_times: list = []          # wall-clock time of each finalized epoch
+        self._store = None                   # open file: one JSON line per finalized epoch
 
     # ---- helpers -------------------------------------------------------------
     def log(self, *a):
@@ -110,6 +112,41 @@ class Node:
                 self.send_to(m["who"], {"type": "SYNC", "items": self.history[start:start + 50]})
         elif t == "SYNC":
             self.on_sync(m["items"])
+
+    # ---- saving to disk ----------------------------------------------------------------
+    def open_store(self, path: str) -> int:
+        """Replay finalized epochs saved at `path`, then append every new one there.
+
+        Saved epochs are re-checked exactly like a sync from a peer, so a damaged or
+        edited file cannot put a wrong balance into the ledger: the replay just stops."""
+        items = []
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        items.append(json.loads(line))
+                    except ValueError:
+                        break                # a half-written last line after a crash
+        before = self.ledger.epoch
+        if items:
+            self.on_sync(items)
+        loaded = self.ledger.epoch - before
+        if loaded < len(items):
+            self.log("store: kept", loaded, "of", len(items), "saved epochs; rewriting file")
+        # rewrite with exactly the epochs that replayed, so the file and memory agree
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for it in self.history:
+                f.write(json.dumps(it, separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+        self._store = open(path, "a", encoding="utf-8")
+        return loaded
+
+    def _save(self, item: dict) -> None:
+        if self._store:
+            self._store.write(json.dumps(item, separators=(",", ":")) + "\n")
+            self._store.flush()
+            os.fsync(self._store.fileno())
 
     # ---- catching up after a restart or a late start ------------------------------------
     def _maybe_sync(self, epoch: int, peer_hex: str) -> None:
@@ -299,7 +336,9 @@ class Node:
             if h in self.first_seen:
                 self.latencies.append(now - self.first_seen.pop(h))
         self.epoch_times.append(now)
-        self.history.append({"proposal": prop, "votes": sorted(votes, key=lambda v: v["voter"])})
+        item = {"proposal": prop, "votes": sorted(votes, key=lambda v: v["voter"])}
+        self.history.append(item)
+        self._save(item)
         L.epoch += 1
         self.last_cert = sorted(votes, key=lambda v: v["voter"])
         self.prev_committee = comm
