@@ -58,10 +58,11 @@ def run(p: Params):
         i = issuance_rate(p, t)
         F = p.fee_rate * p.velocity * adoption(p, t) * S        # fees per year
         L = max(rho * S, 1.0)
-        y = (alpha * i * S + 0.5 * F) / L                      # yield per year on locked coins
+        y = (alpha * i * S + F / 3) / L                      # yield per year on locked coins
 
         minted = i * S * dt
-        burned = 0.5 * F * dt
+        burned = F / 3 * dt                                     # fee split: 1/3 burn, 1/3 nodes, 1/3 interest
+        node_income = (1 - alpha) * i * S + F / 3
         S += minted - burned
 
         # people's response to the yield gap
@@ -86,6 +87,7 @@ def run(p: Params):
                 "staking_apy_pct": round(y * 100, 3),
                 "real_apy_pct": round(((1 + y) / (S / year_start_S) - 1) * 100, 3),
                 "alpha": round(alpha, 3),
+                "node_income_from_fees_pct": round(100 * (F / 3) / node_income, 1),
             })
             year_start_S = S
     return rows
@@ -105,10 +107,10 @@ def main():
         rows = run(p)
         all_rows += rows
         print(f"\n== {p.name} ==")
-        print(f"{'yr':>3} {'supply(M)':>10} {'infl%':>7} {'lock%':>6} {'APY%':>7} {'realAPY%':>8} {'alpha':>6}")
+        print(f"{'yr':>3} {'supply(M)':>10} {'infl%':>7} {'lock%':>6} {'APY%':>7} {'realAPY%':>8} {'alpha':>6} {'fee%node':>8}")
         for r in rows:
             print(f"{r['year']:>3} {r['supply_m']:>10.2f} {r['net_inflation_pct']:>7.2f} "
-                  f"{r['lock_ratio_pct']:>6.1f} {r['staking_apy_pct']:>7.2f} {r['real_apy_pct']:>8.2f} {r['alpha']:>6.2f}")
+                  f"{r['lock_ratio_pct']:>6.1f} {r['staking_apy_pct']:>7.2f} {r['real_apy_pct']:>8.2f} {r['alpha']:>6.2f} {r['node_income_from_fees_pct']:>8.1f}")
     with open(out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()))
         w.writeheader()

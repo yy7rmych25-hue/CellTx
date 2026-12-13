@@ -42,6 +42,22 @@ class TestBasicFlow(unittest.TestCase):
             self.assertFalse(n.ledger.owns(alice.address, old_kp.pubkey))
         self.assertEqual(len({n.ledger.state_root() for n in c.nodes}), 1)
 
+    def test_fee_split_thirds_and_supply_adds_up(self):
+        alice, bob = Wallet(fee=3000), Wallet()
+        c = LocalCluster(4, genesis_extra={alice.address: 1000 * UNIT})
+        n0 = c.nodes[0]
+        n0.submit(alice.send(bob.address, 5 * UNIT, n0.ledger.epoch))
+        c.run(); c.epoch()
+        L = n0.ledger
+        self.assertEqual(L.burned, 1000)
+        c.epoch(); c.epoch()
+        for n in c.nodes:
+            L = n.ledger
+            held = sum(x.balance + x.locked for x in L.cells.values())
+            held += sum(a for _, a in L.pending_sends.values()) + L.interest_pool + L.node_fee_pool
+            self.assertEqual(held, L.supply, "every coin is accounted for")
+        self.assertEqual(len({n.ledger.state_root() for n in c.nodes}), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

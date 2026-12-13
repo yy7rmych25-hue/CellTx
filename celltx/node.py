@@ -316,13 +316,17 @@ class Node:
         if cert["epoch"] < 0:
             return
         minted = issuance_per_epoch(self.p, cert["epoch"], L.supply)
-        pool = int(minted * self.p.node_share)
+        fees = L.node_fee_pool                  # existing coins, already counted in supply
+        L.node_fee_pool = 0
+        minted_nodes = int(minted * self.p.node_share)
+        pool = minted_nodes + fees
         members = [self.validators[bytes.fromhex(v["voter"])] for v in cert["votes"]]
         paid, leftover = split_rewards(pool, members, self.p, list(self.validators.values()))
         for nid, amt in paid.items():
             L.mint(nid, amt)
-        L.supply += minted - pool + leftover
-        L.interest_pool += minted - pool + leftover
+        # L.mint() above added what nodes were paid to supply; only `minted` is new money
+        L.supply += minted - sum(paid.values())
+        L.interest_pool += minted - minted_nodes + leftover
         self._pay_interest()
 
     def _pay_interest(self) -> None:

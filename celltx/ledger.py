@@ -37,6 +37,7 @@ class Ledger:
         self.supply = sum(genesis.values())
         self.burned = 0
         self.interest_pool = 0
+        self.node_fee_pool = 0   # 1/3 of fees, paid to the committee with the next rewards
 
     def cell(self, addr: bytes) -> Cell:
         return self.cells.setdefault(addr, Cell())
@@ -109,10 +110,12 @@ class Ledger:
         elif tx.type == TxType.ROTATE:
             c.rotate_to = tx.link
         c.balance -= tx.fee
-        burn = tx.fee // 2
+        # fee split: 1/3 burned, 1/3 to nodes, the rest to the interest pool
+        burn, to_nodes = tx.fee // 3, tx.fee // 3
         self.burned += burn
         self.supply -= burn
-        self.interest_pool += tx.fee - burn
+        self.node_fee_pool += to_nodes
+        self.interest_pool += tx.fee - burn - to_nodes
         c.nonce, c.head, c.pubkey = tx.nonce, tx.hash, tx.pubkey
         if tx.type != TxType.ROTATE:
             c.rotate_to = b""
@@ -139,7 +142,7 @@ class Ledger:
         self.supply += amount
 
     def state_root(self) -> bytes:
-        parts = [b"%d" % self.epoch]
+        parts = [b"%d|%d|%d" % (self.epoch, self.node_fee_pool, self.interest_pool)]
         for a in sorted(self.cells):
             c = self.cells[a]
             parts.append(a + c.head + b"%d|%d|%d|%d" % (c.balance, c.locked, c.nonce, c.frozen_until) + c.rotate_to)
